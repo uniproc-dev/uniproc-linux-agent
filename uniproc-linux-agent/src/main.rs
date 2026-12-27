@@ -12,7 +12,6 @@ mod probes;
 mod procfs;
 mod report;
 mod rpc;
-mod seed;
 mod snapshots;
 mod tasks;
 mod units;

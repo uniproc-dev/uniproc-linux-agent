@@ -1,14 +1,13 @@
-use std::io::Read;
-use std::mem::size_of;
+use libbpf_rs::libbpf_sys;
+use std::ffi::c_void;
+use std::mem::{size_of, take};
+use std::os::fd::RawFd;
+use std::ptr::{self, NonNull};
 
-use libbpf_rs::{Iter, Link};
-use rustc_hash::FxHashMap;
-
-const RECORD_THREAD: u32 = 1;
 const RECORD_PROCESS: u32 = 2;
 
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Counters {
     pub utime: u64,
     pub stime: u64,
@@ -23,32 +22,6 @@ pub struct Counters {
     pub syscw: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
-}
-
-impl Counters {
-    fn add(&mut self, other: &Counters) {
-        self.utime += other.utime;
-        self.stime += other.stime;
-        self.runtime += other.runtime;
-        self.nvcsw += other.nvcsw;
-        self.nivcsw += other.nivcsw;
-        self.min_flt += other.min_flt;
-        self.maj_flt += other.maj_flt;
-        self.rchar += other.rchar;
-        self.wchar += other.wchar;
-        self.syscr += other.syscr;
-        self.syscw += other.syscw;
-        self.read_bytes += other.read_bytes;
-        self.write_bytes += other.write_bytes;
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ThreadRecord {
-    kind: u32,
-    tgid: u32,
-    counters: Counters,
 }
 
 #[repr(C)]
@@ -98,168 +71,181 @@ fn c_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// A process as the kernel holds it, its counters summed over live and exited threads.
 #[derive(Debug, Clone, Copy)]
 pub struct Task {
     pub process: ProcessRecord,
     pub counters: Counters,
 }
 
-/// Walks every task with the task_snapshot iterator.
-pub struct TaskReader {
-    buf: Vec<u8>,
-}
-
-impl TaskReader {
-    pub fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(64 * 1024),
-        }
-    }
-
-    pub fn read(&mut self, link: &Link) -> anyhow::Result<Vec<Task>> {
-        self.buf.clear();
-        Iter::new(link)?.read_to_end(&mut self.buf)?;
-        parse(&self.buf)
+impl From<ProcessRecord> for Task {
+    fn from(process: ProcessRecord) -> Self {
+        let counters = process.exited;
+        Self { process, counters }
     }
 }
 
-fn parse(mut bytes: &[u8]) -> anyhow::Result<Vec<Task>> {
-    let mut order = Vec::new();
-    let mut tasks: FxHashMap<u32, Task> = FxHashMap::default();
-    let mut orphans: Vec<(u32, Counters)> = Vec::new();
-
-    while bytes.len() >= 4 {
-        let kind = u32::from_ne_bytes(bytes[..4].try_into()?);
-        match kind {
-            RECORD_PROCESS => {
-                let record: ProcessRecord = take(&mut bytes)?;
-                order.push(record.tgid);
-                tasks.insert(
-                    record.tgid,
-                    Task {
-                        process: record,
-                        counters: record.exited,
-                    },
-                );
-            }
-            RECORD_THREAD => {
-                let record: ThreadRecord = take(&mut bytes)?;
-                match tasks.get_mut(&record.tgid) {
-                    Some(task) => task.counters.add(&record.counters),
-                    None => orphans.push((record.tgid, record.counters)),
-                }
-            }
-            other => anyhow::bail!("task_snapshot record of unknown kind {other}"),
-        }
-    }
-
-    for (tgid, counters) in orphans {
-        if let Some(task) = tasks.get_mut(&tgid) {
-            task.counters.add(&counters);
-        }
-    }
-
-    Ok(order.into_iter().filter_map(|tgid| tasks.remove(&tgid)).collect())
+#[derive(Default)]
+struct RingContext {
+    records: Vec<ProcessRecord>,
+    invalid: bool,
 }
 
-fn take<T: Copy>(bytes: &mut &[u8]) -> anyhow::Result<T> {
-    let size = size_of::<T>();
-    if bytes.len() < size {
-        anyhow::bail!("task_snapshot record cut short: {} of {size} bytes", bytes.len());
+pub struct GlobalTaskReader {
+    ring: NonNull<libbpf_sys::ring_buffer>,
+    context: Box<RingContext>,
+}
+
+impl GlobalTaskReader {
+    pub fn new(map_fd: RawFd) -> anyhow::Result<Self> {
+        let mut context = Box::new(RingContext {
+            records: Vec::with_capacity(1024),
+            invalid: false,
+        });
+        let ptr = unsafe {
+            libbpf_sys::ring_buffer__new(
+                map_fd,
+                Some(sample_callback),
+                (&mut *context) as *mut RingContext as *mut c_void,
+                ptr::null_mut(),
+            )
+        };
+        let ring = NonNull::new(ptr)
+            .ok_or_else(|| anyhow::Error::from(std::io::Error::last_os_error()))?;
+        Ok(Self { ring, context })
     }
-    let value = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const T) };
-    *bytes = &bytes[size..];
-    Ok(value)
+
+    fn consume(&mut self) -> anyhow::Result<()> {
+        self.context.invalid = false;
+        let ret = unsafe { libbpf_sys::ring_buffer__consume(self.ring.as_ptr()) };
+        anyhow::ensure!(ret >= 0, "global task ring consume failed with {ret}");
+        anyhow::ensure!(
+            !self.context.invalid,
+            "global task ring produced an invalid task record"
+        );
+        Ok(())
+    }
+
+    pub fn discard_pending(&mut self) -> anyhow::Result<()> {
+        self.consume()?;
+        self.context.records.clear();
+        Ok(())
+    }
+
+    pub fn read(&mut self) -> anyhow::Result<Vec<ProcessRecord>> {
+        self.consume()?;
+        Ok(take(&mut self.context.records))
+    }
+}
+
+unsafe impl Send for GlobalTaskReader {}
+
+impl Drop for GlobalTaskReader {
+    fn drop(&mut self) {
+        unsafe { libbpf_sys::ring_buffer__free(self.ring.as_ptr()) };
+    }
+}
+
+fn push_record(context: &mut RingContext, data: &[u8]) {
+    if data.len() != size_of::<ProcessRecord>() {
+        context.invalid = true;
+        return;
+    }
+    let record = unsafe { ptr::read_unaligned(data.as_ptr() as *const ProcessRecord) };
+    if record.kind != RECORD_PROCESS {
+        context.invalid = true;
+        return;
+    }
+    context.records.push(record);
+}
+
+unsafe extern "C" fn sample_callback(
+    ctx: *mut c_void,
+    data: *mut c_void,
+    size: libbpf_sys::size_t,
+) -> i32 {
+    let context = unsafe { &mut *(ctx as *mut RingContext) };
+    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+    push_record(context, bytes);
+    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn bytes_of<T: Copy>(value: &T) -> Vec<u8> {
-        let ptr = value as *const T as *const u8;
-        unsafe { std::slice::from_raw_parts(ptr, size_of::<T>()) }.to_vec()
-    }
-
-    fn process(tgid: u32, exited_utime: u64) -> ProcessRecord {
+    fn record(kind: u32, tgid: u32) -> ProcessRecord {
         ProcessRecord {
-            kind: RECORD_PROCESS,
+            kind,
             tgid,
             ppid: 1,
-            local_pid: tgid,
-            start_boottime: 1_000 + tgid as u64,
-            exec_id: 0,
-            mnt_ns: 0,
-            pid_ns: 0,
+            local_pid: 2,
+            start_boottime: 3,
+            exec_id: 4,
+            mnt_ns: 5,
+            pid_ns: 6,
             exited: Counters {
-                utime: exited_utime,
+                utime: 100,
+                write_bytes: 4096,
                 ..Default::default()
             },
-            rss_file: 0,
-            rss_anon: 0,
-            rss_shmem: 0,
+            rss_file: 7,
+            rss_anon: 8,
+            rss_shmem: 1,
             swap: 0,
-            hiwater_rss: 0,
-            total_vm: 0,
-            hiwater_vm: 0,
+            hiwater_rss: 16,
+            total_vm: 32,
+            hiwater_vm: 32,
             threads: 2,
             state: 0,
             exit_state: 0,
             static_prio: 120,
             policy: 0,
             rt_priority: 0,
-            uid: 0,
-            view_pid: tgid,
-            comm: *b"bash\0\0\0\0\0\0\0\0\0\0\0\0",
-            cgroup: [0; 128],
-        }
-    }
-
-    fn thread(tgid: u32, utime: u64) -> ThreadRecord {
-        ThreadRecord {
-            kind: RECORD_THREAD,
-            tgid,
-            counters: Counters {
-                utime,
-                ..Default::default()
+            uid: 1000,
+            view_pid: 0,
+            comm: {
+                let mut name = [0; 16];
+                name[..8].copy_from_slice(b"postgres");
+                name
             },
+            cgroup: [b'a'; 128],
         }
     }
 
     #[test]
-    fn a_process_sums_its_live_and_exited_threads() {
-        let mut stream = bytes_of(&process(7, 100));
-        stream.extend(bytes_of(&thread(7, 10)));
-        stream.extend(bytes_of(&thread(7, 5)));
-        stream.extend(bytes_of(&process(8, 0)));
-        stream.extend(bytes_of(&thread(8, 1)));
-
-        let tasks = parse(&stream).unwrap();
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].process.tgid, 7);
-        assert_eq!(tasks[0].counters.utime, 115);
-        assert_eq!(tasks[0].process.comm(), "bash");
-        assert_eq!(tasks[1].counters.utime, 1);
+    fn a_process_record_carries_its_summed_counters_into_a_task() {
+        let task = Task::from(record(RECORD_PROCESS, 700));
+        assert_eq!(task.process.tgid, 700);
+        assert_eq!(task.process.comm(), "postgres");
+        assert_eq!(task.counters.utime, 100);
+        assert_eq!(task.counters.write_bytes, 4096);
     }
 
     #[test]
-    fn a_thread_seen_before_its_leader_still_counts() {
-        let mut stream = bytes_of(&thread(9, 3));
-        stream.extend(bytes_of(&process(9, 0)));
-        let tasks = parse(&stream).unwrap();
-        assert_eq!(tasks[0].counters.utime, 3);
-    }
+    fn invalid_ring_records_are_rejected() {
+        let mut context = RingContext::default();
+        let good = record(RECORD_PROCESS, 1);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&good as *const ProcessRecord).cast::<u8>(),
+                size_of::<ProcessRecord>(),
+            )
+        };
+        push_record(&mut context, bytes);
+        assert_eq!(context.records.len(), 1);
 
-    #[test]
-    fn a_record_cut_short_is_an_error() {
-        let stream = bytes_of(&process(7, 0));
-        assert!(parse(&stream[..stream.len() - 1]).is_err());
-    }
+        push_record(&mut context, &bytes[..10]);
+        assert!(context.invalid);
+        context.invalid = false;
 
-    #[test]
-    fn the_records_match_the_c_layout() {
-        assert_eq!(size_of::<ThreadRecord>(), 8 + 13 * 8);
-        assert_eq!(size_of::<ProcessRecord>(), 16 + 4 * 8 + 13 * 8 + 7 * 8 + 8 * 4 + 16 + 128);
+        let wrong_kind = record(99, 2);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&wrong_kind as *const ProcessRecord).cast::<u8>(),
+                size_of::<ProcessRecord>(),
+            )
+        };
+        push_record(&mut context, bytes);
+        assert!(context.invalid);
     }
 }

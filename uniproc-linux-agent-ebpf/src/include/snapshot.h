@@ -3,7 +3,6 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 
-#define RECORD_THREAD  1
 #define RECORD_PROCESS 2
 
 #define PF_KTHREAD 0x00200000
@@ -23,12 +22,6 @@ struct thread_counters {
     __u64 syscw;
     __u64 read_bytes;
     __u64 write_bytes;
-};
-
-struct thread_record {
-    __u32 kind;
-    __u32 tgid;
-    struct thread_counters counters;
 };
 
 struct process_record {

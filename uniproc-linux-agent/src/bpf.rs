@@ -3,13 +3,12 @@ use crate::environment_resolver::read_namespace_inode;
 use crate::iter_gc::IterGc;
 use crate::model::{Probed, Transports};
 use crate::probes::{self, RawMachineStats, RawProcessStats};
-use crate::seed;
-use crate::tasks::{Task, TaskReader};
+use crate::tasks::{Counters, GlobalTaskReader, ProcessRecord, Task};
 use anyhow::{Context, anyhow};
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, OpenObject};
-use rustc_hash::FxHashMap;
-use std::mem::{MaybeUninit, size_of};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::fd::{AsFd, AsRawFd};
 
 mod prog {
@@ -21,7 +20,8 @@ pub struct BpfAgent<'a> {
     skel: ProgSkel<'a>,
     gc: IterGc,
     batch: BatchLookup,
-    tasks: TaskReader,
+    tasks: GlobalTaskReader,
+    cookie_counter: u64,
     unprobed: u64,
 }
 
@@ -55,24 +55,64 @@ impl<'a> BpfAgent<'a> {
         let mut skel = open_skel.load().context("loading the BPF programs")?;
         check_layout(&skel.maps.process_stats_map, size_of::<RawProcessStats>())?;
         check_layout(&skel.maps.machine_stats_map, size_of::<RawMachineStats>())?;
+        check_task_record_layout()?;
         skel.attach().context("attaching the BPF programs")?;
 
-        let seed_fd = skel.progs.seed_processes.as_fd().as_raw_fd();
-        seed::seed_existing_processes(seed_fd).context("seeding the running processes")?;
-
-        let iter_fd = skel.progs.list_processes.as_fd().as_raw_fd();
+        let tasks = GlobalTaskReader::new(skel.maps.global_task_ring.as_fd().as_raw_fd())
+            .context("opening the global task ring")?;
 
         Ok(Self {
-            gc: IterGc::new(10, iter_fd),
+            gc: IterGc::new(10),
             batch: BatchLookup::new(),
-            tasks: TaskReader::new(),
+            tasks,
+            cookie_counter: 0,
             unprobed: 0,
             skel,
         })
     }
 
     pub fn sample(&mut self) -> anyhow::Result<Sample> {
-        let _ = self.gc.maybe_gc(&mut self.skel.maps.process_stats_map);
+        self.tasks.discard_pending()?;
+        self.cookie_counter = self.cookie_counter.wrapping_add(1);
+        let cookie = 0x5555_0000_0000_0000u64 | (self.cookie_counter & 0xffff_ffff);
+
+        let dropped_before = {
+            let bss = self
+                .skel
+                .maps
+                .bss_data
+                .as_deref_mut()
+                .context("global task bss map is missing")?;
+            bss.snapshot_cookie = cookie;
+            bss.snapshot_dropped
+        };
+
+        self.skel
+            .progs
+            .global_task_snapshot
+            .test_run(libbpf_rs::ProgramInput::default())
+            .context("running the global task snapshot program")?;
+
+        {
+            let bss = self
+                .skel
+                .maps
+                .bss_data
+                .as_deref_mut()
+                .context("global task bss map is missing")?;
+            bss.snapshot_cookie = 0;
+            anyhow::ensure!(
+                bss.snapshot_dropped == dropped_before,
+                "global task snapshot dropped {} records",
+                bss.snapshot_dropped - dropped_before
+            );
+        }
+
+        let records = self.tasks.read().context("reading the global task ring")?;
+        let tasks: Vec<Task> = records.into_iter().map(Task::from).collect();
+        let live_pids: FxHashSet<u32> = tasks.iter().map(|t| t.process.tgid).collect();
+        self.gc
+            .maybe_gc(&mut self.skel.maps.process_stats_map, &live_pids)?;
 
         if let Some(bss) = self.skel.maps.bss_data.as_deref() {
             let unprobed = unsafe { std::ptr::read_volatile(&bss.process_stats_full) };
@@ -83,14 +123,6 @@ impl<'a> BpfAgent<'a> {
                 self.unprobed = unprobed;
             }
         }
-
-        let link = self
-            .skel
-            .links
-            .task_snapshot
-            .as_ref()
-            .ok_or_else(|| anyhow!("task_snapshot is not attached"))?;
-        let tasks = self.tasks.read(link).context("reading the task snapshot")?;
 
         let probed = self
             .batch
@@ -145,6 +177,55 @@ fn check_layout(map: &impl MapCore, value_size: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn check_task_record_layout() -> anyhow::Result<()> {
+    type CRecord = prog::types::process_record;
+    anyhow::ensure!(
+        size_of::<CRecord>() == size_of::<ProcessRecord>()
+            && size_of::<prog::types::thread_counters>() == size_of::<Counters>(),
+        "process_record layout mismatch between BPF and Rust"
+    );
+
+    macro_rules! check_offsets {
+        ($($field:ident),* $(,)?) => {
+            $(
+                anyhow::ensure!(
+                    offset_of!(CRecord, $field) == offset_of!(ProcessRecord, $field),
+                    "process_record field {} offset mismatch",
+                    stringify!($field)
+                );
+            )*
+        };
+    }
+    check_offsets!(
+        tgid,
+        ppid,
+        local_pid,
+        start_boottime,
+        exec_id,
+        mnt_ns,
+        pid_ns,
+        exited,
+        rss_file,
+        rss_anon,
+        rss_shmem,
+        swap,
+        hiwater_rss,
+        total_vm,
+        hiwater_vm,
+        threads,
+        state,
+        exit_state,
+        static_prio,
+        policy,
+        rt_priority,
+        uid,
+        view_pid,
+        comm,
+        cgroup,
+    );
+    Ok(())
+}
+
 fn setup_rlimits() -> anyhow::Result<()> {
     let rlim = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
@@ -158,8 +239,8 @@ fn setup_rlimits() -> anyhow::Result<()> {
 }
 
 /// The oldest kernel with the mm_struct layout of the committed vmlinux.h
-/// (6.2) and the sock_send_length/sock_recv_length tracepoints (6.3).
-const MIN_KERNEL: (u32, u32) = (6, 3);
+/// (6.2), the sock tracepoints (6.3) and the bpf_iter_task kfuncs (6.7).
+const MIN_KERNEL: (u32, u32) = (6, 7);
 
 fn check_kernel() -> anyhow::Result<()> {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
@@ -195,18 +276,30 @@ mod tests {
         assert!(lists_symbol(kallsyms, "p9_client_rpc"));
         assert!(lists_symbol(kallsyms, "vfs_read"));
         assert!(!lists_symbol(kallsyms, "p9_client"));
-        assert!(!lists_symbol("0000000000000000 T p9_client_rpc_extra\n", "p9_client_rpc"));
+        assert!(!lists_symbol(
+            "0000000000000000 T p9_client_rpc_extra\n",
+            "p9_client_rpc"
+        ));
         assert!(kernel_has("vfs_read"));
     }
 
     #[test]
     fn kernel_releases_parse_to_major_and_minor() {
-        assert_eq!(kernel_version("6.18.33.1-microsoft-standard-WSL2\n"), Some((6, 18)));
-        assert_eq!(kernel_version("5.15.167.4-microsoft-standard-WSL2"), Some((5, 15)));
+        assert_eq!(
+            kernel_version("6.18.33.1-microsoft-standard-WSL2\n"),
+            Some((6, 18))
+        );
+        assert_eq!(
+            kernel_version("5.15.167.4-microsoft-standard-WSL2"),
+            Some((5, 15))
+        );
         assert_eq!(kernel_version("6.2"), Some((6, 2)));
         assert_eq!(kernel_version("weird"), None);
         assert!(kernel_version("5.15.1").unwrap() < MIN_KERNEL);
         assert!(kernel_version("6.10.0").unwrap() >= MIN_KERNEL);
-        assert!(kernel_version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap()).is_some());
+        assert!(
+            kernel_version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap())
+                .is_some()
+        );
     }
 }
