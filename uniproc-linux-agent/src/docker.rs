@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::OsStr,
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -11,6 +12,7 @@ use serde_json::Value;
 
 pub const API_VERSION: &str = "v1.44";
 const SOCKET: &str = "/var/run/docker.sock";
+pub const PROXY_SOCKET: &str = "/run/guest-services/docker.proxy.sock";
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -96,6 +98,28 @@ fn allowed_path(path: &str) -> bool {
     !id.is_empty() && !id.contains('/')
 }
 
+fn socket_path_from(
+    override_path: Option<&OsStr>,
+    default_exists: bool,
+    proxy_exists: bool,
+) -> PathBuf {
+    if let Some(path) = override_path.filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if default_exists || !proxy_exists {
+        return PathBuf::from(SOCKET);
+    }
+    PathBuf::from(PROXY_SOCKET)
+}
+
+fn socket_path() -> PathBuf {
+    socket_path_from(
+        std::env::var_os("UNIPROC_DOCKER_SOCKET").as_deref(),
+        Path::new(SOCKET).exists(),
+        Path::new(PROXY_SOCKET).exists(),
+    )
+}
+
 /// The running containers, as a thread of its own last heard from the daemon.
 #[derive(Clone, Default)]
 pub struct Docker {
@@ -112,7 +136,7 @@ impl Docker {
             .spawn(move || {
                 let mut known = HashMap::new();
                 loop {
-                    let containers = poll_shared(Path::new(SOCKET), &mut known);
+                    let containers = poll_shared(&socket_path(), &mut known);
                     *shared.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(containers);
                     std::thread::sleep(POLL_EVERY);
                 }
@@ -340,6 +364,24 @@ mod tests {
         assert_eq!(body(b"HTTP/1.0 200 OK\r\n\r\n[]").unwrap(), "[]");
         assert!(body(b"HTTP/1.1 404 Not Found\r\n\r\n{}").is_err());
         assert!(body(b"garbage").is_err());
+    }
+
+    #[test]
+    fn docker_socket_env_wins_and_proxy_socket_is_a_fallback() {
+        assert_eq!(
+            socket_path_from(Some(OsStr::new("/custom.sock")), true, true),
+            PathBuf::from("/custom.sock")
+        );
+        assert_eq!(
+            socket_path_from(Some(OsStr::new("")), true, true),
+            PathBuf::from(SOCKET)
+        );
+        assert_eq!(socket_path_from(None, true, true), PathBuf::from(SOCKET));
+        assert_eq!(
+            socket_path_from(None, false, true),
+            PathBuf::from(PROXY_SOCKET)
+        );
+        assert_eq!(socket_path_from(None, false, false), PathBuf::from(SOCKET));
     }
 
     #[test]

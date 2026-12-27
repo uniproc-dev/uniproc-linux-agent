@@ -1,8 +1,8 @@
 //! capnp RPC front-end, mirroring uniproc-windows-agent's src/rpc:
 //! `Endpoint` + `SessionAcceptor` + a `linux_agent::Server` impl.
 //!
-//! One listener: vsock port 5000, which the host (Windows) dials in from
-//! outside the VM. There used to be a second one on a uds socket for in-guest
+//! One listener: vsock port 5000 by default (`UNIPROC_VSOCK_PORT` overrides it),
+//! which the host (Windows) dials in from outside the VM. There used to be a second one on a uds socket for in-guest
 //! clients, but nothing consumes it - anything running inside the VM can read
 //! the same data straight from /proc.
 
@@ -549,10 +549,11 @@ pub async fn run(feed: Feed, units: Units, secret: Vec<u8>) -> Result<()> {
     // the host is the process that started us.
     let handshake = HandshakeMode::hmac(secret);
 
+    let port = vsock_port();
     // On Linux the listen-side target is ignored (binds VMADDR_CID_ANY).
     let vsock = Endpoint::Vsock {
         target: VsockTarget::Cid(0),
-        port: WSL_AGENT_VSOCK_PORT,
+        port,
     };
 
     // Failing to bind most likely means something else already holds the port -
@@ -560,7 +561,7 @@ pub async fn run(feed: Feed, units: Units, secret: Vec<u8>) -> Result<()> {
     let vsock_listener = match vsock.listen().await {
         Ok(listener) => listener,
         Err(e) => {
-            tracing::error!("failed to bind vsock port {WSL_AGENT_VSOCK_PORT}: {e:?}");
+            tracing::error!("failed to bind vsock port {port}: {e:?}");
             std::process::exit(EXIT_PORT_TAKEN);
         }
     };
@@ -568,6 +569,16 @@ pub async fn run(feed: Feed, units: Units, secret: Vec<u8>) -> Result<()> {
     tracing::info!(%vsock, "listening");
 
     serve_loop(vsock_listener, AgentImpl { feed, units }, handshake).await
+}
+
+fn vsock_port_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(WSL_AGENT_VSOCK_PORT)
+}
+
+fn vsock_port() -> u32 {
+    vsock_port_from(std::env::var("UNIPROC_VSOCK_PORT").ok().as_deref())
 }
 
 /// Exit status when the vsock port is already bound.
@@ -654,6 +665,15 @@ async fn serve_loop(listener: Listener, agent: AgentImpl, handshake: HandshakeMo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vsock_port_env_override_defaults_safely() {
+        assert_eq!(vsock_port_from(None), WSL_AGENT_VSOCK_PORT);
+        assert_eq!(vsock_port_from(Some("")), WSL_AGENT_VSOCK_PORT);
+        assert_eq!(vsock_port_from(Some("0")), WSL_AGENT_VSOCK_PORT);
+        assert_eq!(vsock_port_from(Some("junk")), WSL_AGENT_VSOCK_PORT);
+        assert_eq!(vsock_port_from(Some("5001")), 5001);
+    }
+
     use std::cell::RefCell;
 
     use uniproc_agent_kit::{Epoch, Versioned};
